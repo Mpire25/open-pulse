@@ -1612,18 +1612,30 @@ export function intradayBatches(dates: string[]): string[][] {
   return batches
 }
 
-/** Whether every sleep session of a day was recorded on the Mac's clock. */
-function sleepMatchesMachineTime(date: string): boolean {
+/**
+ * Whether a day's sleep was recorded on the Mac's clock: false once any session
+ * wasn't, null when there is no sleep (or no civil time) to tell by.
+ */
+function sleepOnMachineClock(date: string): boolean | null {
   const sessions = peekDay(date)?.sleepDay?.sessions ?? []
-  return sessions.length > 0 && sessions.every((night) =>
-    [[night.startTime, night.startCivilMinute], [night.endTime, night.endCivilMinute]].every(([time, civilMinute]) => {
+  const matches = sessions.flatMap((night) =>
+    [[night.startTime, night.startCivilMinute], [night.endTime, night.endCivilMinute]].map(([time, civilMinute]) => {
       const physical = new Date(time as string)
-      if (typeof civilMinute !== 'number' || !Number.isFinite(physical.getTime())) return false
+      if (typeof civilMinute !== 'number' || !Number.isFinite(physical.getTime())) return null
       const difference = Math.abs(physical.getHours() * 60 + physical.getMinutes() - civilMinute)
       // Offsets differ by at least 15 minutes; less than that is rounding.
       return Math.min(difference, 24 * 60 - difference) < 5
     })
   )
+  if (matches.includes(false)) return false
+  return matches.length > 0 && !matches.includes(null) ? true : null
+}
+
+/** The nights either side of a day, as evidence for the day between them. */
+function nightsOnMachineClock(date: string): boolean | null {
+  const nights = [sleepOnMachineClock(date), sleepOnMachineClock(shiftIsoDate(date, 1))]
+  if (nights.includes(false)) return false
+  return nights.includes(null) ? null : true
 }
 
 function rollupsByLocalDate(points: RollupPoint[]): Map<string, RollupPoint[]> {
@@ -1673,20 +1685,24 @@ async function fetchIntradayBatch(
   const recorded = (date: string): boolean => Boolean(steps?.has(date) || heart?.has(date))
   const onMachineClock = async (date: string, index: number): Promise<boolean> => {
     if (index > 0 && index < dates.length - 1 && !dates.slice(index - 1, index + 2).some(recorded)) return true
-    if (sleepMatchesMachineTime(date) && sleepMatchesMachineTime(shiftIsoDate(date, 1))) return true
-    const dataType = heart ? 'heart-rate' : 'steps'
-    const point = await getFirstDataPoint(
-      token,
-      dataType,
-      heart ? 'sample' : 'interval',
-      date,
-      shiftIsoDate(date, 1),
-      'google-wearables',
-      priority,
-      signal
-    )
-    const anchor = point ? physicalTimeAnchor(point, dataType) : null
-    return !anchor || anchorMatchesMachineTime(anchor)
+    if (nightsOnMachineClock(date)) return true
+    // A day can have steps but no heart rate, so steps get their own check then.
+    const dataTypes: IntradayRollupDataType[] = [...(heart ? ['heart-rate' as const] : []), ...(steps ? ['steps' as const] : [])]
+    for (const dataType of dataTypes) {
+      const point = await getFirstDataPoint(
+        token,
+        dataType,
+        dataType === 'steps' ? 'interval' : 'sample',
+        date,
+        shiftIsoDate(date, 1),
+        'google-wearables',
+        priority,
+        signal
+      )
+      const anchor = point ? physicalTimeAnchor(point, dataType) : null
+      if (anchor) return anchorMatchesMachineTime(anchor)
+    }
+    return true
   }
   const matches = await Promise.all(dates.map((date, index) =>
     onMachineClock(date, index).catch((error) => {
@@ -1731,10 +1747,14 @@ export async function prefetchIntraday(
       (scope !== 'steps' && !isFresh(INTRADAY_HEART_GROUP, date))
     )
   )
-  const batches = intradayBatches(stale).filter((batch) => batch.length > 1)
-  if (!batches.length) return
+  if (stale.length < 2) return
   // Only used as clock evidence, so failing to read it just means more probes.
-  await getSleepRange(batches[0][0], shiftIsoDate(batches.at(-1)!.at(-1)!, 1), false, signal, { mode: 'await', priority })
+  await getSleepRange(stale[0], shiftIsoDate(stale[stale.length - 1], 1), false, signal, { mode: 'await', priority })
+  // Days slept on another clock need their own civil reads, so batching them
+  // would only add requests.
+  const batches = intradayBatches(stale.filter((date) => nightsOnMachineClock(date) !== false))
+    .filter((batch) => batch.length > 1)
+  if (!batches.length) return
   const token = await requireGoogleAccessToken()
   assertCurrentAccount(generation)
   let next = 0

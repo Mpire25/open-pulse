@@ -35,6 +35,8 @@ let calls: Call[] = []
 let offsetAt: (at: number) => number
 let wornAt: (at: number) => boolean
 let hasSleep: boolean
+let hasHeart: boolean
+let end: string
 let reject: (call: Call) => boolean
 let onCall: (call: Call) => void
 
@@ -51,7 +53,7 @@ function civil(at: number): Record<string, unknown> {
 const civilDate = (at: number): string => new Date(at + offsetAt(at)).toISOString().slice(0, 10)
 
 /** Readings every 20 minutes, each with its own value so a shifted hour shows. */
-function readings(from: number, to: number): Reading[] {
+function recorded(from: number, to: number): Reading[] {
   const out: Reading[] = []
   for (let at = Math.ceil(from / (HOUR / 3)) * (HOUR / 3); at < to; at += HOUR / 3) {
     if (wornAt(at)) out.push({ at, value: 50 + ((at / (HOUR / 3)) % 97) })
@@ -87,6 +89,7 @@ function sleepPoints(): unknown[] {
 async function fakeGoogle(input: string | URL | Request, init?: RequestInit): Promise<Response> {
   const url = new URL(String(input))
   const kind = url.pathname.match(/dataTypes\/([^/]+)\//)?.[1]
+  const readings = (from: number, to: number): Reading[] => kind === 'heart-rate' && !hasHeart ? [] : recorded(from, to)
   if (kind !== 'steps' && kind !== 'heart-rate') {
     if (kind === 'sleep') calls.push({ kind, method: 'raw', start: '' })
     return Response.json({ dataPoints: kind === 'sleep' && hasSleep ? sleepPoints() : [] })
@@ -150,7 +153,7 @@ interface Exported { intraday: Record<'hourly' | 'heartRate', { rows: unknown[][
 async function runExport(signal = new AbortController().signal, progress: number[] = []): Promise<Exported> {
   const path = join(userData, 'export.json')
   await exportHealthData(
-    { start: START, end: END, metrics: [], sections: ['hourly'], fullHeartRate: true },
+    { start: START, end, metrics: [], sections: ['hourly'], fullHeartRate: true },
     path,
     signal,
     (update) => { if (update.phase === 'intraday') progress.push(update.done ?? 0) }
@@ -163,16 +166,16 @@ function expectTrackerHours(exported: Exported): void {
   const from = Date.parse(`${START}T00:00:00Z`)
   const steps = new Map<string, number[]>()
   const heart: unknown[][] = []
-  for (const { at, value } of readings(from - 24 * HOUR, from + (DAYS + 1) * 24 * HOUR)) {
+  for (const { at, value } of recorded(from - 24 * HOUR, from + (DAYS + 1) * 24 * HOUR)) {
     const date = civilDate(at)
-    if (date < START || date > END) continue
+    if (date < START || date > end) continue
     const [hours, minutes] = new Date(at + offsetAt(at)).toISOString().slice(11, 16).split(':')
-    heart.push([date, `${hours}:${minutes}:00`, value])
+    if (hasHeart) heart.push([date, `${hours}:${minutes}:00`, value])
     if (!steps.has(date)) steps.set(date, new Array(24).fill(0))
     steps.get(date)![Number(hours)] += value
   }
   const sorted = (rows: unknown[][]): string[] => rows.map((row) => row.join(' ')).sort()
-  expect(heart.length).toBeGreaterThan(0)
+  expect(steps.size).toBeGreaterThan(0)
   expect(sorted(exported.intraday.heartRate.rows)).toEqual(sorted(heart))
   expect(exported.intraday.hourly.rows.filter((row) => row[2] != null).map((row) => row.slice(0, 3)))
     .toEqual([...steps].flatMap(([date, hourly]) => hourly.map((value, hour) => [date, hour, value])))
@@ -186,6 +189,8 @@ beforeEach(() => {
   offsetAt = machineOffset
   wornAt = () => true
   hasSleep = true
+  hasHeart = true
+  end = END
   reject = () => false
   onCall = () => {}
   globalThis.fetch = fakeGoogle as typeof fetch
@@ -249,6 +254,25 @@ describe('intraday export batches', () => {
     const exported = await runExport()
     expect(calls.filter((call) => call.kind === 'heart-rate' && call.method === 'raw').map((call) => call.start).sort())
       .toEqual(['2026-03-03', '2026-03-04', '2026-03-05', '2026-03-06'])
+    expectTrackerHours(exported)
+  }, 60_000)
+
+  test('keeps the tracker\'s own hours when a day abroad has steps but no heart rate', async () => {
+    end = '2026-03-03'
+    hasSleep = false
+    hasHeart = false
+    offsetAt = () => 9 * HOUR
+    expectTrackerHours(await runExport())
+  }, 60_000)
+
+  test('does not batch days the sleep records already place on another clock', async () => {
+    end = '2026-03-03'
+    offsetAt = () => 9 * HOUR
+    const exported = await runExport()
+    // One rollup, one check and one civil read per day and type, as before batching.
+    for (const kind of ['steps', 'heart-rate'] as const) {
+      expect([count(kind, 'rollUp'), count(kind, 'probe'), count(kind, 'raw')]).toEqual([3, 3, 3])
+    }
     expectTrackerHours(exported)
   }, 60_000)
 
