@@ -1067,6 +1067,36 @@ describe('health data freshness', () => {
     }
   })
 
+  test('the later of two reads started in the same millisecond wins', async () => {
+    const date = shiftIsoDate(localToday(), -20)
+    let releaseFirst!: () => void
+    let firstStarted!: () => void
+    const started = new Promise<void>((resolve) => { firstStarted = resolve })
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      requests.push(String(input))
+      if (requests.length > 1) return stepsResponse(date, 2000)
+      await new Promise<void>((resolve) => {
+        releaseFirst = resolve
+        firstStarted()
+      })
+      return stepsResponse(date, 1000)
+    }) as typeof fetch
+
+    const frozen = Date.now()
+    const clock = spyOn(Date, 'now').mockImplementation(() => frozen)
+    try {
+      const first = getSeries(['steps'], date, date)
+      await started
+      const second = await getSeries(['steps'], date, date, true)
+      expect(second.days[date].steps).toBe(2000)
+      releaseFirst()
+      await first
+      expect(peekDay(date)?.values.steps).toBe(2000)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   test.each([440, 450])('a newer sleep summary keeps stages and rechecks detail only if totals differ (%i minutes)', async (detailMinutes) => {
     const date = shiftIsoDate(localToday(), -20)
     let releaseDetail!: () => void

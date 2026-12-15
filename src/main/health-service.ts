@@ -190,6 +190,14 @@ function isFresh(group: string, date: string, now = Date.now()): boolean {
   return isPartialFetchCoolingDown(fetchedAt(partialFetchGroupId(group), date), now)
 }
 
+let lastRequestTime = 0
+
+/** Strictly increasing, so reads started in the same millisecond still have an order. */
+function nextRequestTime(): number {
+  lastRequestTime = Math.max(Date.now(), lastRequestTime + 1)
+  return lastRequestTime
+}
+
 function hasNewerFetch(group: string, date: string, requestedAt: number): boolean {
   return (fetchedAt(group, date) ?? 0) > requestedAt
     || (fetchedAt(partialFetchGroupId(group), date) ?? 0) > requestedAt
@@ -757,7 +765,7 @@ function ensureGroup(
   signal?: AbortSignal
 ): Promise<void> {
   return syncDays(group.id, start, end, force, generation, options, async (span, priority, spanSignal) => {
-    const requestedAt = Date.now()
+    const requestedAt = nextRequestTime()
     const result = await group.fetch(token, span.start, shiftIsoDate(span.end, 1), priority, spanSignal)
     assertCurrentAccount(generation)
     const complete = result instanceof Map
@@ -852,7 +860,7 @@ function ensureSleepSummaryRange(
   signal?: AbortSignal
 ): Promise<void> {
   return syncDays(SLEEP_SUMMARY_GROUP, start, end, force, generation, options, async (span, priority, spanSignal) => {
-    const requestedAt = Date.now()
+    const requestedAt = nextRequestTime()
     const points = await listData(
       token,
       'sleep',
@@ -896,7 +904,7 @@ function ensureSleepRange(
   signal?: AbortSignal
 ): Promise<void> {
   return syncDays(SLEEP_DETAIL_GROUP, start, end, force, generation, options, async (span, priority, spanSignal) => {
-    const requestedAt = Date.now()
+    const requestedAt = nextRequestTime()
     const points = await listData(
       token,
       'sleep',
@@ -1166,7 +1174,7 @@ function ensureWorkoutsRange(
   signal?: AbortSignal
 ): Promise<void> {
   return syncDays(WORKOUTS_GROUP, start, end, force, generation, options, async (span, priority, spanSignal) => {
-    const requestedAt = Date.now()
+    const requestedAt = nextRequestTime()
     const points = await listData(
       token,
       'exercise',
