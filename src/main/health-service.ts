@@ -1580,6 +1580,200 @@ async function ensureIntradayHeart(
   markFetched(group, [date])
 }
 
+/** Google caps a heart-rate rollup at 14 days; 13 leaves room for a 25-hour day. */
+const INTRADAY_BATCH_DAYS = 13
+const INTRADAY_BATCH_CONCURRENCY = 4
+
+function localMidnight(date: string): Date {
+  const [year, month, day] = date.split('-').map(Number)
+  return new Date(year, month - 1, day)
+}
+
+/**
+ * Consecutive days that one physical rollup can cover. Windows are counted from
+ * the start of the range, so a batch ends at a clock change: every day keeps
+ * the windows it would get if it were read alone.
+ */
+export function intradayBatches(dates: string[]): string[][] {
+  const batches: string[][] = []
+  for (const { dates: span } of contiguousDateSpans(dates)) {
+    let batch: string[] = []
+    for (const date of span) {
+      const offsetChanged = batch.length > 0 &&
+        localMidnight(date).getTimezoneOffset() !== localMidnight(batch[0]).getTimezoneOffset()
+      if (batch.length === INTRADAY_BATCH_DAYS || offsetChanged) {
+        batches.push(batch)
+        batch = []
+      }
+      batch.push(date)
+    }
+    batches.push(batch)
+  }
+  return batches
+}
+
+/**
+ * Whether a day's sleep was recorded on the Mac's clock: false once any session
+ * wasn't, null when there is no sleep (or no civil time) to tell by.
+ */
+function sleepOnMachineClock(date: string): boolean | null {
+  const sessions = peekDay(date)?.sleepDay?.sessions ?? []
+  const matches = sessions.flatMap((night) =>
+    [[night.startTime, night.startCivilMinute], [night.endTime, night.endCivilMinute]].map(([time, civilMinute]) => {
+      const physical = new Date(time as string)
+      if (typeof civilMinute !== 'number' || !Number.isFinite(physical.getTime())) return null
+      const difference = Math.abs(physical.getHours() * 60 + physical.getMinutes() - civilMinute)
+      // Offsets differ by at least 15 minutes; less than that is rounding.
+      return Math.min(difference, 24 * 60 - difference) < 5
+    })
+  )
+  if (matches.includes(false)) return false
+  return matches.length > 0 && !matches.includes(null) ? true : null
+}
+
+/** The nights either side of a day, as evidence for the day between them. */
+function nightsOnMachineClock(date: string): boolean | null {
+  const nights = [sleepOnMachineClock(date), sleepOnMachineClock(shiftIsoDate(date, 1))]
+  if (nights.includes(false)) return false
+  return nights.includes(null) ? null : true
+}
+
+function rollupsByLocalDate(points: RollupPoint[]): Map<string, RollupPoint[]> {
+  const days = new Map<string, RollupPoint[]>()
+  for (const point of points) {
+    const start = point.startTime ? new Date(point.startTime) : null
+    if (!start || !Number.isFinite(start.getTime())) continue
+    const date = isoDate(start)
+    const day = days.get(date)
+    if (day) day.push(point)
+    else days.set(date, [point])
+  }
+  return days
+}
+
+async function fetchIntradayBatch(
+  token: string,
+  dates: string[],
+  scope: IntradayScope,
+  generation: number,
+  signal: AbortSignal | undefined,
+  priority: Priority
+): Promise<string[]> {
+  const requestedAt = Date.now()
+  const startTime = physicalDayRange(dates[0]).startTime
+  const endTime = physicalDayRange(dates[dates.length - 1]).endTime
+  const read = async (
+    wanted: boolean,
+    group: string,
+    dataType: IntradayRollupDataType,
+    windowSeconds: number
+  ): Promise<Map<string, RollupPoint[]> | null> =>
+    wanted && dates.some((date) => !isFresh(group, date))
+      ? rollupsByLocalDate(await physicalRollUp(
+          token, dataType, startTime, endTime, windowSeconds, 'google-wearables', priority, signal
+        ))
+      : null
+  const [steps, heart] = await Promise.all([
+    read(scope !== 'heart', INTRADAY_STEPS_GROUP, 'steps', STEPS_ROLLUP_WINDOW_SECONDS),
+    read(scope !== 'steps', INTRADAY_HEART_GROUP, 'heart-rate', HEART_RATE_ROLLUP_WINDOW_SECONDS)
+  ])
+  assertCurrentAccount(generation)
+
+  // Rollups carry no civil time, so each day needs evidence that the tracker
+  // was on the Mac's clock. The nights either side of a day give it for free.
+  // A day with nothing recorded on it or next to it has no hours to mislabel.
+  const recorded = (date: string): boolean => Boolean(steps?.has(date) || heart?.has(date))
+  const onMachineClock = async (date: string, index: number): Promise<boolean> => {
+    if (index > 0 && index < dates.length - 1 && !dates.slice(index - 1, index + 2).some(recorded)) return true
+    if (nightsOnMachineClock(date)) return true
+    // A day can have steps but no heart rate, so steps get their own check then.
+    const dataTypes: IntradayRollupDataType[] = [...(heart ? ['heart-rate' as const] : []), ...(steps ? ['steps' as const] : [])]
+    for (const dataType of dataTypes) {
+      const point = await getFirstDataPoint(
+        token,
+        dataType,
+        dataType === 'steps' ? 'interval' : 'sample',
+        date,
+        shiftIsoDate(date, 1),
+        'google-wearables',
+        priority,
+        signal
+      )
+      const anchor = point ? physicalTimeAnchor(point, dataType) : null
+      if (anchor) return anchorMatchesMachineTime(anchor)
+    }
+    return true
+  }
+  const matches = await Promise.all(dates.map((date, index) =>
+    onMachineClock(date, index).catch((error) => {
+      rethrowIfAborted(error)
+      return false
+    })
+  ))
+  assertCurrentAccount(generation)
+
+  const stored = dates.filter((_date, index) => matches[index])
+  for (const date of stored) {
+    if (steps && !hasNewerFetch(INTRADAY_STEPS_GROUP, date, requestedAt)) {
+      setIntradaySteps(date, hourlyStepsFromRollups(steps.get(date) ?? []))
+      markFetched(INTRADAY_STEPS_GROUP, [date], requestedAt)
+    }
+    if (heart && !hasNewerFetch(INTRADAY_HEART_GROUP, date, requestedAt)) {
+      setIntradayHeart(date, heartRatePointsFromRollups(heart.get(date) ?? []))
+      markFetched(INTRADAY_HEART_GROUP, [date], requestedAt)
+    }
+  }
+  return stored
+}
+
+/**
+ * Fills the archive with many past days of intraday data in few requests, ahead
+ * of reading them one by one with getIntraday. Days it can't settle (a failed
+ * batch, or a tracker on another clock) are left for getIntraday to read.
+ */
+export async function prefetchIntraday(
+  start: string,
+  end: string,
+  scope: IntradayScope,
+  signal?: AbortSignal,
+  priority: Priority = 2,
+  onStored?: (dates: string[]) => void
+): Promise<void> {
+  const generation = healthAccountGeneration
+  const today = todayIso()
+  const stale = listDates(...normalizeRange(start, end)).filter((date) =>
+    date < today && (
+      (scope !== 'heart' && !isFresh(INTRADAY_STEPS_GROUP, date)) ||
+      (scope !== 'steps' && !isFresh(INTRADAY_HEART_GROUP, date))
+    )
+  )
+  if (stale.length < 2) return
+  // Only used as clock evidence, so failing to read it just means more probes.
+  await getSleepRange(stale[0], shiftIsoDate(stale[stale.length - 1], 1), false, signal, { mode: 'await', priority })
+  // Days slept on another clock need their own civil reads, so batching them
+  // would only add requests.
+  const batches = intradayBatches(stale.filter((date) => nightsOnMachineClock(date) !== false))
+    .filter((batch) => batch.length > 1)
+  if (!batches.length) return
+  const token = await requireGoogleAccessToken()
+  assertCurrentAccount(generation)
+  let next = 0
+  const worker = async (): Promise<void> => {
+    while (next < batches.length) {
+      signal?.throwIfAborted()
+      const batch = batches[next++]
+      try {
+        onStored?.(await fetchIntradayBatch(token, batch, scope, generation, signal, priority))
+      } catch (error) {
+        signal?.throwIfAborted()
+        assertCurrentAccount(generation)
+        console.warn(`[health] intraday batch failed for ${batch[0]}..${batch.at(-1)}; reading its days singly:`, error)
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(INTRADAY_BATCH_CONCURRENCY, batches.length) }, worker))
+}
+
 // ---------------------------------------------------------------------------
 // Public queries
 

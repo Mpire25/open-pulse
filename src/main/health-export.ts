@@ -11,6 +11,7 @@ import {
   getSleepRange,
   getWorkoutHeartRateFor,
   getWorkoutsRange,
+  prefetchIntraday,
   type SyncOptions
 } from './health-service'
 import { buildHealthExport, type HealthExportIntradayDay } from './health-export-format'
@@ -45,6 +46,7 @@ async function readIntraday(
   let next = 0
   let done = 0
   onProgress({ phase: 'intraday', done, total: dates.length })
+  const prefetched = new Set<string>()
   const worker = async (): Promise<void> => {
     while (next < dates.length && !stop.signal.aborted) {
       const index = next++
@@ -56,10 +58,19 @@ async function readIntraday(
         stop.abort(error)
         throw error
       }
-      if (!stop.signal.aborted) onProgress({ phase: 'intraday', done: ++done, total: dates.length })
+      if (!stop.signal.aborted && !prefetched.has(dates[index])) {
+        onProgress({ phase: 'intraday', done: ++done, total: dates.length })
+      }
     }
   }
   try {
+    // Most days arrive here in batches; the workers then read them from the
+    // archive and ask Google only for the days that are left.
+    await prefetchIntraday(start, end, scope, stop.signal, INTRADAY_PRIORITY, (stored) => {
+      for (const date of stored) prefetched.add(date)
+      done += stored.length
+      onProgress({ phase: 'intraday', done, total: dates.length })
+    })
     await Promise.all(Array.from({ length: Math.min(INTRADAY_CONCURRENCY, dates.length) }, worker))
   } finally {
     signal.removeEventListener('abort', forward)
