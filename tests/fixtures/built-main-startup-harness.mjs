@@ -25,7 +25,7 @@ const electron = {
   BrowserWindow: boundary, Menu: {}, shell: {}, ipcMain: {}, Notification: boundary,
   webContents: {}, session: {}, nativeImage: {}, Tray: boundary, screen: {}
 }
-const context = createContext({ console, process, Buffer, URL, URLSearchParams, TextDecoder, TextEncoder, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, fetch })
+const context = createContext({ console, process, Buffer, URL, URLSearchParams, TextDecoder, TextEncoder, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, fetch, performance })
 const realRequire = createRequire(entry)
 const allowedBuiltins = new Set(builtinModules.flatMap((name) => [name, `node:${name}`]))
 function load(specifier) {

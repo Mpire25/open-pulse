@@ -19,14 +19,19 @@ export class HealthApiError extends Error {
 // ---------------------------------------------------------------------------
 // Request scheduler
 //
-// The v4 API rate-limits aggressively, so requests are spaced client-side.
+// Google allows 300 requests per minute per user, counted per minute rather
+// than per second. A token bucket lets a page's requests leave together and only
+// paces sustained work: BURST + one minute of refills stays below 300.
 // The queue is priority-ordered: the numbers on screen (selected-day data)
 // jump ahead of history backfills instead of waiting behind them.
 
 /** 0 = selected-day essentials, 1 = short trend windows, 2 = long history. */
 export type Priority = 0 | 1 | 2
 
-const SPACING_MS = 225
+const BURST = 50
+const REFILL_MS = 250
+/** Tokens long history reads leave behind, so a page opened mid-backfill is still instant. */
+const HISTORY_RESERVE = 15
 
 interface Waiter {
   priority: Priority
@@ -38,7 +43,10 @@ interface Waiter {
 }
 
 let seq = 0
-let nextSlotAt = 0
+let tokens = BURST
+// Monotonic time: a system clock change must not stall or flood the queue.
+let refilledAt = performance.now()
+let blockedUntil = 0
 let slotTimer: NodeJS.Timeout | null = null
 const waiters: Waiter[] = []
 
@@ -79,20 +87,38 @@ function acquireSlot(priority: Priority, signal?: AbortSignal): Promise<void> {
   })
 }
 
+function refillTokens(now: number): void {
+  const earned = Math.max(0, Math.floor((now - refilledAt) / REFILL_MS))
+  tokens = Math.min(BURST, tokens + earned)
+  refilledAt = tokens === BURST ? now : refilledAt + earned * REFILL_MS
+}
+
+/** Google said stop: hold every request, then resume at the paced rate. */
+function pauseQueue(delay: number): void {
+  const now = performance.now()
+  blockedUntil = Math.max(blockedUntil, now + delay)
+  tokens = 0
+  refilledAt = blockedUntil
+}
+
 function pumpQueue(): void {
-  if (slotTimer || waiters.length === 0) return
-  slotTimer = setTimeout(
-    () => {
-      slotTimer = null
-      const next = waiters.shift()
-      if (!next) return
-      if (next.signal && next.onAbort) next.signal.removeEventListener('abort', next.onAbort)
-      nextSlotAt = Date.now() + SPACING_MS
-      next.resolve()
-      pumpQueue()
-    },
-    Math.max(0, nextSlotAt - Date.now())
-  )
+  if (slotTimer) clearTimeout(slotTimer)
+  slotTimer = null
+  while (waiters.length > 0) {
+    const now = performance.now()
+    refillTokens(now)
+    const next = waiters[0]
+    const needed = next.priority === 2 ? HISTORY_RESERVE + 1 : 1
+    if (now < blockedUntil || tokens < needed) {
+      const refillAt = refilledAt + (needed - tokens) * REFILL_MS
+      slotTimer = setTimeout(pumpQueue, Math.max(1, Math.max(blockedUntil, refillAt) - now))
+      return
+    }
+    waiters.shift()
+    tokens--
+    if (next.signal && next.onAbort) next.signal.removeEventListener('abort', next.onAbort)
+    next.resolve()
+  }
 }
 
 // In-flight counter so the renderer can show a live sync indicator.
@@ -118,6 +144,7 @@ async function requestResponse(
   try {
     for (let retry = 0; ; retry++) {
       await acquireSlot(priority, init?.signal ?? undefined)
+      init?.signal?.throwIfAborted()
       const resp = await fetch(`${BASE}${path}`, {
         ...init,
         headers: {
@@ -132,6 +159,7 @@ async function requestResponse(
           Number.isFinite(retryAfter) && retryAfter > 0
             ? Math.min(30_000, retryAfter * 1000)
             : Math.min(30_000, 1100 * 2 ** retry)
+        pauseQueue(delay)
         await waitFor(delay, init?.signal)
         continue
       }
